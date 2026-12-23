@@ -943,17 +943,8 @@ def _is_completed(booking, as_of):
     return booking.start is not None and booking.start < as_of
 
 
-def _audit_cancellations(bookings, as_of, findings):
-    """Cancellation patterns per invitee email.
-
-    One finding per invitee, by strength: three or more
-    cancellations is a reschedule loop; two with nothing
-    completed and nothing rebooked is repeat
-    cancellations; one with no later active booking is
-    canceled and never rebooked. The stronger finding
-    replaces the weaker ones so one invitee is not
-    flagged three times for the same story.
-    """
+def _cancellation_patterns(bookings, as_of):
+    """Yield cancellation and rebooking details per invitee."""
     by_email = defaultdict(list)
     for booking in bookings:
         email = normalize_name(booking.invitee_email)
@@ -976,6 +967,13 @@ def _audit_cancellations(bookings, as_of, findings):
             for b in active)
         upcoming = any(b.start is not None
                        and b.start >= as_of for b in active)
+        yield email, canceled, completed, rebooked, upcoming
+
+
+def _audit_cancellations(bookings, as_of, findings):
+    """Report one finding per invitee, using the strongest pattern."""
+    for email, canceled, completed, rebooked, upcoming in \
+            _cancellation_patterns(bookings, as_of):
         if len(canceled) >= 3:
             _add(findings, "reschedule-loop", "warning",
                  canceled[2],
@@ -994,7 +992,7 @@ def _audit_cancellations(bookings, as_of, findings):
                  % email)
         elif not rebooked and not upcoming:
             _add(findings, "canceled-never-rebooked",
-                 "warning", last_canceled,
+                 "warning", canceled[-1],
                  "invitee %s canceled and has no later "
                  "active booking; the lead went quiet"
                  % email)
@@ -1043,6 +1041,31 @@ def _median(values):
     if len(ordered) % 2:
         return ordered[middle]
     return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def _host_cancellation_rows(bookings, present, as_of):
+    groups = defaultdict(list)
+    for booking in bookings:
+        groups[_host_key(booking, present)].append(booking)
+    rows = []
+    for host in sorted(groups, key=lambda key: (-len(groups[key]), key)):
+        group = groups[host]
+        canceled = sum(1 for b in group if b.is_canceled)
+        never_rebooked = loops = 0
+        for _, cancels, _, rebooked, upcoming in \
+                _cancellation_patterns(group, as_of):
+            never_rebooked += int(not rebooked and not upcoming)
+            loops += int(len(cancels) >= 3)
+        rows.append({
+            "host": group[0].host or "(no host)",
+            "bookings": len(group),
+            "canceled": canceled,
+            "cancellation_rate": round(
+                100.0 * canceled / len(group), 1),
+            "never_rebooked": never_rebooked,
+            "reschedule_loops": loops,
+        })
+    return rows
 
 
 def summarize(bookings, findings, present, as_of):
@@ -1154,7 +1177,7 @@ def summarize(bookings, findings, present, as_of):
     hosts = sorted(host_rows.values(),
                    key=lambda r: (-r["bookings"], r["host"]))
 
-    return {
+    summary = {
         "bookings": total,
         "active": len(active),
         "canceled": len(canceled),
@@ -1184,6 +1207,10 @@ def summarize(bookings, findings, present, as_of):
         "findings_by_code": dict(Counter(f.code
                                          for f in findings)),
     }
+    if "host" in present:
+        summary["by_host_cancellations"] = _host_cancellation_rows(
+            bookings, present, as_of)
+    return summary
 
 
 def render_text(summary, findings, opts, as_of, present):
@@ -1248,6 +1275,19 @@ def render_text(summary, findings, opts, as_of, present):
                          % (entry["name"], entry["bookings"],
                             entry["canceled"],
                             entry["cancellation_rate"]))
+    if summary.get("by_host_cancellations"):
+        lines.append("")
+        lines.append("Cancellations by host:")
+        lines.append("%-20s %9s %9s %8s %14s %5s"
+                     % ("host", "bookings", "canceled", "rate",
+                        "never rebooked", "loops"))
+        for entry in summary["by_host_cancellations"]:
+            lines.append("%-20s %9d %9d %7.1f%% %14d %5d"
+                         % (entry["host"][:20],
+                            entry["bookings"], entry["canceled"],
+                            entry["cancellation_rate"],
+                            entry["never_rebooked"],
+                            entry["reschedule_loops"]))
     if summary["hosts"]:
         lines.append("")
         lines.append("Bookings per host:")

@@ -805,6 +805,64 @@ class SummaryTests(unittest.TestCase):
         entry = summary["by_event_type"][0]
         self.assertEqual(entry["cancellation_rate"], 50.0)
 
+    def test_cancellations_are_counted_separately_per_host(self):
+        rows = [
+            {"Event ID": str(n), "Host": host,
+             "Invitee Email": invitee + "@team.example",
+             "Start Time": "2026-12-%02d 10:00" % (n + 10),
+             "End Time": "2026-12-%02d 10:30" % (n + 10),
+             "Canceled": "true" if canceled else "false",
+             "Status": "Canceled" if canceled else "Confirmed"}
+            for n, (host, invitee, canceled) in enumerate([
+                ("Ana Ruiz", "loop", True),
+                ("ana  ruiz", "loop", True),
+                ("Ana Ruiz", "loop", True),
+                ("Ana Ruiz", "quiet", True),
+                ("Bo Patel", "loop", True),
+                ("Bo Patel", "other", False),
+                ("Ana Ruiz", "loop", False),
+            ], start=12)
+        ]
+        bookings, findings, present = audit(rows)
+        summary = doctor.summarize(bookings, findings, present,
+                                   AS_OF)
+        expected = [
+            {"host": "Ana Ruiz", "bookings": 5, "canceled": 4,
+             "cancellation_rate": 80.0, "never_rebooked": 1,
+             "reschedule_loops": 1},
+            {"host": "Bo Patel", "bookings": 2, "canceled": 1,
+             "cancellation_rate": 50.0, "never_rebooked": 1,
+             "reschedule_loops": 0},
+        ]
+        payload = json.loads(doctor.render_json(summary, findings,
+                                               AS_OF))
+        self.assertEqual(payload["summary"]["by_host_cancellations"],
+                         expected)
+        text = doctor.render_text(summary, findings,
+                                  doctor.default_opts(),
+                                  AS_OF, present)
+        heading = text.splitlines().index("Cancellations by host:")
+        self.assertEqual(text.splitlines()[heading + 2].split(),
+                         ["Ana", "Ruiz", "5", "4", "80.0%", "1", "1"])
+        self.assertEqual(text.splitlines()[heading + 3].split(),
+                         ["Bo", "Patel", "2", "1", "50.0%", "1", "0"])
+
+    def test_cancellation_breakdown_is_absent_without_host_column(self):
+        header = [column for column in HEADER if column != "Host"]
+        rows = [{"Canceled": "true", "Status": "Canceled"}]
+        bookings, findings, present = audit(rows, header)
+        summary = doctor.summarize(bookings, findings, present,
+                                   AS_OF)
+        payload = json.loads(doctor.render_json(summary, findings,
+                                               AS_OF))
+        self.assertNotIn("by_host_cancellations", payload["summary"])
+        text = doctor.render_text(summary, findings,
+                                  doctor.default_opts(),
+                                  AS_OF, present)
+        self.assertNotIn("Cancellations by host:", text)
+        self.assertIn("Bookings per host:", text)
+        self.assertIn("Note: no host column", text)
+
     def test_cancellation_rate_by_weekday(self):
         summary = self.summarize([{}])  # Tuesday 2026-12-22
         self.assertEqual(summary["by_weekday"][0]["name"],

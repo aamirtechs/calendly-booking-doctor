@@ -335,6 +335,14 @@ time, not a grade.
 * Rebooked means an active booking starting after the
   canceled one. A completed meeting before the cancel
   does not rescue it.
+* When the export has a host column, the CLI and browser
+  reports include the booking count, cancellation rate,
+  never-rebooked invitees, and reschedule loops for each
+  host calendar. Rebooking and loop counts are evaluated
+  within that calendar; a loop can also count as never
+  rebooked. Empty host cells form a `(no host)` group.
+  Without the column there is no new text section or
+  `by_host_cancellations` JSON field.
 * With no host column, overlap and buffer checks treat
   every booking as one host calendar and the report says
   so, because a single-person Calendly export has no
