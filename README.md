@@ -25,8 +25,10 @@ file carries guest names and email addresses.
 
 No install needed:
 [aamirtechs.github.io/calendly-booking-doctor](https://aamirtechs.github.io/calendly-booking-doctor/)
-runs the same audit 100% in your browser, with the
-bundled sample loaded. Nothing is uploaded.
+runs the audit in your browser with the bundled sample
+loaded. The browser demo uses fixed time zone offsets.
+For daylight saving adjustments, use the Python CLI with
+local time zone data. Nothing is uploaded.
 
 ## Install
 
@@ -77,11 +79,12 @@ example `-8` for a host on Pacific standard time.
 
 Invitee time zones accept an explicit offset (`UTC+05:30`,
 `GMT-8`, `+02:00`), a zone name (`America/New_York`,
-`Asia/Karachi`), or an abbreviation (`PST`, `CET`). Named
-zones use an approximate standard-time offset table built
-into the tool, and daylight saving time is ignored, so a
-flagged local time can be an hour off near a boundary.
-An explicit offset in the export always wins.
+`Asia/Karachi`), or an abbreviation (`PST`, `CET`). An
+explicit offset in the export always wins. For named
+zones the CLI uses Python's `zoneinfo` to look up the
+offset at the start of each booking. For example,
+`America/New_York` uses UTC-04:00 in July 2026 and
+UTC-05:00 in December 2026.
 
 Past, upcoming, and completed are judged as of now by
 default. `--as-of YYYY-MM-DD` pins the audit date, which
@@ -269,8 +272,8 @@ Warnings:
   percent or more of at least five bookings.
 * `invitee-timezone-risk`: the booking starts before 7am
   or at or after 10pm invitee local time, or the invitee
-  sits nine or more hours from the host clock. Named
-  zones use approximate standard offsets.
+  sits nine or more hours from the host clock. The CLI
+  includes the invitee's UTC offset in the finding.
 * `missing-invitee-timezone`, `unknown-invitee-timezone`:
   no time zone recorded, or one the audit cannot read.
 * `missing-intake-answers`: blank intake answers on an
@@ -342,10 +345,11 @@ time, not a grade.
 * A missing end time assumes 30 minutes for overlap and
   buffer checks, and is flagged on its own. Skipping the
   booking would hide real double bookings.
-* Named time zones use approximate standard-time offsets
-  and ignore daylight saving time. The alternative is
-  shipping a timezone database; the finding names the
-  local time it computed so a human can judge the edge.
+* The CLI reads local time zone data offline. If a zone
+  or the database is unavailable, it falls back to the
+  built-in standard-time estimates. These estimates and
+  abbreviations ignore daylight saving shifts. A zone
+  missing from both sources is reported as unknown.
 * Start times with no offset read as the host clock,
   which defaults to UTC. If your export is already in
   host local time, pass `--host-utc-offset` once and the
@@ -367,9 +371,9 @@ time, not a grade.
 python3 -m unittest discover -s tests
 ```
 
-144 tests, zero dependencies. Samples live in `examples/`
-and are covered by the test suite, so the numbers in this
-README cannot drift silently.
+The suite covers the samples in `examples/` and requires
+no third-party packages. Tests for specific time zone
+transitions skip when the relevant zone data is missing.
 
 ## License
 

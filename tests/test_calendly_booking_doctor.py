@@ -5,7 +5,8 @@ import os
 import subprocess
 import sys
 import unittest
-from datetime import datetime, time
+from datetime import datetime, time, timedelta, timezone
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import calendly_booking_doctor as doctor
@@ -463,6 +464,102 @@ class TimeTests(unittest.TestCase):
 
 
 class TimezoneRiskTests(unittest.TestCase):
+    def timezone_risks(self, start, zone="America/New_York", **opts):
+        rows = [{"Start Time": start, "Invitee Time Zone": zone}]
+        header = ["Start Time", "Invitee Time Zone"]
+        _, findings, _ = audit(rows, header=header, **opts)
+        return [f.message for f in findings
+                if f.code == "invitee-timezone-risk"]
+
+    def require_zone(self, zone):
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(zone)
+        except (ImportError, KeyError):
+            self.skipTest("no timezone data for " + zone)
+
+    def test_new_york_summer_and_winter(self):
+        self.require_zone("America/New_York")
+        for date, offset in [("2026-07-10", "UTC-04:00"),
+                             ("2026-12-10", "UTC-05:00")]:
+            with self.subTest(date=date):
+                message, = self.timezone_risks(date + " 09:00")
+                self.assertIn(offset, message)
+        # Exactly 07:00 in July, still 06:00 in December.
+        self.assertEqual(self.timezone_risks("2026-07-10 11:00"), [])
+        self.assertTrue(self.timezone_risks("2026-12-10 11:00"))
+
+    def test_dst_transitions_use_the_booking_instant(self):
+        self.require_zone("America/New_York")
+        for start, clock, offset in [
+                ("2026-03-08T06:59Z", "01:59", "UTC-05:00"),
+                ("2026-03-08T07:00Z", "03:00", "UTC-04:00"),
+                ("2026-11-01T05:30Z", "01:30", "UTC-04:00"),
+                ("2026-11-01T06:30Z", "01:30", "UTC-05:00")]:
+            with self.subTest(start=start):
+                message, = self.timezone_risks(start)
+                self.assertIn(clock, message)
+                self.assertIn(offset, message)
+
+    def test_host_clock_only_applies_to_naive_starts(self):
+        self.require_zone("America/New_York")
+        for start in ("2026-03-08 12:30", "2026-03-08T07:00Z",
+                      "2026-03-08 07:00 UTC", "2026-03-08 07:00 GMT",
+                      "2026-03-08T09:00+02:00"):
+            with self.subTest(start=start):
+                message, = self.timezone_risks(
+                    start, "America/New_York (EST)", host_utc_offset=5.5)
+                self.assertIn("03:00", message)
+                self.assertIn("UTC-04:00", message)
+
+    def test_aware_booking_start_keeps_its_instant(self):
+        start = datetime(2026, 7, 10, 11, tzinfo=timezone(timedelta(hours=2)))
+        booking = doctor.Booking(row=2, timezone_raw="UTC-04:00",
+                                 dates={"start": start})
+        opts = doctor.default_opts()
+        opts["host_utc_offset"] = 5.5
+        findings = doctor.audit([booking], {"timezone"}, AS_OF, opts)
+        risk, = [f for f in findings if f.code == "invitee-timezone-risk"]
+        self.assertIn("starts at 05:00", risk.message)
+
+    def test_named_zone_spellings(self):
+        self.require_zone("America/New_York")
+        for zone in ("america/new york", "EST (America/New_York)"):
+            with self.subTest(zone=zone):
+                message, = self.timezone_risks("2026-07-10 09:00", zone)
+                self.assertIn("UTC-04:00", message)
+
+    def test_iana_etc_gmt_is_not_an_explicit_offset(self):
+        self.require_zone("Etc/GMT+5")
+        message, = self.timezone_risks("2026-07-10 10:00", "Etc/GMT+5")
+        self.assertIn("UTC-05:00", message)
+
+    def test_non_hour_daylight_offset(self):
+        self.require_zone("Australia/Adelaide")
+        message, = self.timezone_risks(
+            "2026-01-15 13:00", "Australia/Adelaide")
+        self.assertIn("23:30", message)
+        self.assertIn("UTC+10:30", message)
+
+    def test_explicit_offset_wins_over_named_zone(self):
+        message, = self.timezone_risks(
+            "2026-07-10 11:00", "America/New_York (UTC-05:30)")
+        self.assertIn("starts at 05:30", message)
+        self.assertIn("UTC-05:30", message)
+
+    def test_standard_offset_without_zoneinfo(self):
+        with patch.object(doctor, "ZoneInfo", None, create=True):
+            message, = self.timezone_risks("2026-07-10 11:00")
+        self.assertIn("06:00", message)
+        self.assertIn("UTC-05:00", message)
+
+    def test_standard_offset_without_zone_data(self):
+        with patch.object(doctor, "ZoneInfo",
+                          side_effect=KeyError, create=True):
+            message, = self.timezone_risks("2026-07-10 11:00")
+        self.assertIn("06:00", message)
+        self.assertIn("UTC-05:00", message)
+
     def test_early_local_start(self):
         self.assertIn(
             "invitee-timezone-risk",

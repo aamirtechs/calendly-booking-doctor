@@ -32,7 +32,12 @@ import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 __version__ = "1.0.0"
 VERSION = __version__
@@ -133,11 +138,8 @@ PLACEHOLDER_NAMES = ("test", "testing", "asdf", "qwerty",
                      "xxx", "n/a", "na", "none", "unknown",
                      "guest", "invitee")
 
-# Approximate standard-time UTC offsets in hours for the
-# timezone names Calendly exports. This is a heuristic:
-# daylight saving time is ignored, so a flagged local time
-# can be an hour off near a boundary. An explicit offset
-# in the export (UTC+05:30, GMT-8, +05:00) always wins.
+# Standard-time estimates for abbreviations and for named
+# zones when the local timezone database is unavailable.
 TIMEZONE_OFFSETS = {
     "utc": 0, "gmt": 0, "europe/london": 0,
     "europe/dublin": 0, "europe/lisbon": 0,
@@ -290,6 +292,35 @@ _OFFSET_TAIL = re.compile(
     r"([+-])(\d{1,2})(?::?(\d{2}))?\s*$")
 
 
+def _split_timestamp_offset(text):
+    """Return the timestamp text and its explicit offset, if any."""
+    utc = re.search(r"\s*(Z|UTC|GMT)$", text, re.IGNORECASE)
+    if utc:
+        return text[:utc.start()].strip(), 0.0
+    match = _OFFSET_TAIL.search(text)
+    # A bare date can end with -DD. Require a time first.
+    if match and re.search(r"\d:\d\d", text):
+        sign = 1 if match.group(1) == "+" else -1
+        offset = sign * (int(match.group(2))
+                         + int(match.group(3) or 0) / 60.0)
+        return text[:match.start()].strip(), offset
+    return text, None
+
+
+def _booking_start_utc(booking, host_offset):
+    """Apply the host offset only to unqualified start times."""
+    start = booking.start
+    if start.tzinfo is not None:
+        return start.astimezone(timezone.utc)
+    # parse_timestamp already converted offset-bearing starts to UTC.
+    if host_offset:
+        raw = booking.date_raw.get("start", "")
+        _, explicit = _split_timestamp_offset(raw)
+        if explicit is None:
+            start -= timedelta(hours=host_offset)
+    return start.replace(tzinfo=timezone.utc)
+
+
 def parse_timestamp(text):
     """Parse a date or timestamp, or return None.
 
@@ -306,21 +337,8 @@ def parse_timestamp(text):
     text = str(text).strip()
     if not text:
         return None
-    cleaned = text.replace("T", " ").strip()
-    offset = None
-    if re.search(r"(Z|UTC|GMT)$", cleaned, re.IGNORECASE):
-        offset = 0.0
-        cleaned = re.sub(r"\s*(Z|UTC|GMT)$", "", cleaned,
-                         flags=re.IGNORECASE).strip()
-    else:
-        match = _OFFSET_TAIL.search(cleaned)
-        # Only treat a trailing +HH:MM as an offset when a
-        # time precedes it, so a bare date stays a date.
-        if match and re.search(r"\d:\d\d", cleaned):
-            sign = 1 if match.group(1) == "+" else -1
-            offset = sign * (int(match.group(2))
-                             + int(match.group(3) or 0) / 60.0)
-            cleaned = cleaned[:match.start()].strip()
+    cleaned, offset = _split_timestamp_offset(text)
+    cleaned = cleaned.replace("T", " ")
     cleaned = re.sub(r"\.\d+$", "", cleaned)
     cleaned = cleaned.replace(",", "")
     cleaned = re.sub(r"\s+", " ", cleaned)
@@ -354,15 +372,13 @@ def normalize_status(text):
     return STATUS_ALIASES.get(key, "")
 
 
-def parse_timezone_offset(text):
+def parse_timezone_offset(text, at_utc=None):
     """UTC offset in hours for a timezone cell, or None.
 
     An explicit offset (UTC+05:30, GMT-8, +05:00) wins.
-    Otherwise the name is looked up in TIMEZONE_OFFSETS,
-    an approximate standard-time table (daylight saving
-    ignored). A name with a parenthetical, like
-    "America/New_York (EST)", is tried whole and then by
-    its parts.
+    For a booking instant, try the local timezone database
+    before the standard-time estimates in TIMEZONE_OFFSETS.
+    Without a date, retain the table lookup.
     """
     if text is None:
         return None
@@ -370,7 +386,7 @@ def parse_timezone_offset(text):
     if not raw:
         return None
     match = re.search(
-        r"(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::(\d{2}))?",
+        r"(?<!/)(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::(\d{2}))?",
         raw, re.IGNORECASE)
     if not match:
         match = re.match(r"^([+-])(\d{1,2})(?::(\d{2}))?$",
@@ -379,6 +395,23 @@ def parse_timezone_offset(text):
         sign = 1 if match.group(1) == "+" else -1
         return sign * (int(match.group(2))
                        + int(match.group(3) or 0) / 60.0)
+    if at_utc is not None and ZoneInfo is not None:
+        # Prefer the IANA name in "America/New_York (EST)".
+        # Going from UTC disambiguates the repeated hour in fall.
+        if at_utc.tzinfo is None:
+            at_utc = at_utc.replace(tzinfo=timezone.utc)
+        for part in re.split(r"[()]", raw):
+            if "/" not in part:
+                continue
+            name = re.sub(r"\s+", "_", part.strip())
+            if name.lower().replace("_", " ") in TIMEZONE_OFFSETS:
+                name = name.title()
+            try:
+                zone = ZoneInfo(name)
+            except (KeyError, ValueError):
+                continue
+            offset = at_utc.astimezone(zone).utcoffset()
+            return offset.total_seconds() / 3600
     key = raw.lower().replace("_", " ")
     key = re.sub(r"\s+", " ", key).strip()
     if key in TIMEZONE_OFFSETS:
@@ -793,8 +826,10 @@ def _audit_one(booking, present, as_of, opts, findings):
                  "nobody can tell what local time they "
                  "booked for")
         else:
+            host_offset = opts["host_utc_offset"]
+            utc_start = _booking_start_utc(booking, host_offset)
             offset = parse_timezone_offset(
-                booking.timezone_raw)
+                booking.timezone_raw, utc_start)
             if offset is None:
                 _add(findings, "unknown-invitee-timezone",
                      "warning", booking,
@@ -802,31 +837,23 @@ def _audit_one(booking, present, as_of, opts, findings):
                      "offset this audit can read"
                      % booking.timezone_raw)
             else:
-                # Start is on the host clock (UTC plus the
-                # host offset). Invitee local time shifts
-                # by the difference between the offsets.
-                local = start + timedelta(
-                    hours=offset - opts["host_utc_offset"])
+                local = (utc_start + timedelta(hours=offset)).time()
                 reasons = []
                 if local.hour < 7 or local.hour >= 22:
                     reasons.append(
                         "starts at %s invitee local time"
                         % local.strftime("%H:%M"))
-                if abs(offset - opts["host_utc_offset"]) >= 9:
+                if abs(offset - host_offset) >= 9:
                     reasons.append(
-                        "invitee is %s, %.1f hours from the "
-                        "host clock"
-                        % (format_offset(offset),
-                           abs(offset
-                               - opts["host_utc_offset"])))
+                        "invitee is %.1f hours from the host clock"
+                        % abs(offset - host_offset))
                 if reasons:
                     _add(findings, "invitee-timezone-risk",
                          "warning", booking,
-                         "no-show risk: %s (time zone %r; "
-                         "named zones use approximate "
-                         "standard offsets)"
+                         "no-show risk: %s (time zone %r uses %s)"
                          % (" and ".join(reasons),
-                            booking.timezone_raw))
+                            booking.timezone_raw,
+                            format_offset(offset)))
 
     # --- intake answers --------------------------------------------
     if "answers" in present or \
