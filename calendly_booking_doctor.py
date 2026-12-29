@@ -385,8 +385,10 @@ def parse_timezone_offset(text, at_utc=None):
     raw = str(text).strip()
     if not raw:
         return None
+    # IANA Etc/GMT signs are reversed. Other cells may use a slash
+    # before an explicit offset, e.g. "PST/UTC-08:00".
     match = re.search(
-        r"(?<!/)(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::(\d{2}))?",
+        r"(?<!etc/)(?:utc|gmt)\s*([+-])\s*(\d{1,2})(?::(\d{2}))?",
         raw, re.IGNORECASE)
     if not match:
         match = re.match(r"^([+-])(\d{1,2})(?::(\d{2}))?$",

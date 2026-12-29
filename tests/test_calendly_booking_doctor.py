@@ -547,6 +547,13 @@ class TimezoneRiskTests(unittest.TestCase):
         self.assertIn("starts at 05:30", message)
         self.assertIn("UTC-05:30", message)
 
+    def test_explicit_offset_after_slash(self):
+        for zone in ("PST/UTC-08:00", "Pacific/GMT-8"):
+            with self.subTest(zone=zone):
+                message, = self.timezone_risks("2026-07-01T09:30Z", zone)
+                self.assertIn("starts at 01:30", message)
+                self.assertIn("UTC-08:00", message)
+
     def test_standard_offset_without_zoneinfo(self):
         with patch.object(doctor, "ZoneInfo", None, create=True):
             message, = self.timezone_risks("2026-07-10 11:00")
