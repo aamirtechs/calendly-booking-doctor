@@ -1212,7 +1212,7 @@ function isCompleted(booking, asOf) {
   var start = bookingStart(booking);
   return start !== null && start.micro < asOf.micro;
 }
-function auditCancellations(bookings, asOf, add) {
+function forEachCancellationPattern(bookings, asOf, visit) {
   var byEmail = new Map();
   bookings.forEach(function (booking) {
     var email = normalizeName(booking.invitee_email);
@@ -1247,6 +1247,12 @@ function auditCancellations(bookings, asOf, add) {
       var s = bookingStart(b);
       return s !== null && s.micro >= asOf.micro;
     });
+    visit(email, canceled, completed, rebooked, upcoming);
+  });
+}
+function auditCancellations(bookings, asOf, add) {
+  forEachCancellationPattern(bookings, asOf, function (
+      email, canceled, completed, rebooked, upcoming) {
     if (canceled.length >= 3) {
       add("reschedule-loop", "warning", canceled[2],
           "invitee " + email + " has canceled " +
@@ -1260,7 +1266,7 @@ function auditCancellations(bookings, asOf, add) {
           "invitee " + email + " canceled twice with no " +
           "completed meeting and nothing rebooked");
     } else if (!rebooked && !upcoming) {
-      add("canceled-never-rebooked", "warning", lastCanceled,
+      add("canceled-never-rebooked", "warning", canceled[canceled.length - 1],
           "invitee " + email + " canceled and has no later " +
           "active booking; the lead went quiet");
     }
@@ -1307,6 +1313,35 @@ function round1(value) {
 function rawNum(value) {
   return value !== null && typeof value === "object"
     ? value.__pyFloat : value;
+}
+function hostCancellationRows(bookings, present, asOf) {
+  var groups = new Map();
+  bookings.forEach(function (b) {
+    var key = hostKey(b, present);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(b);
+  });
+  var keys = Array.from(groups.keys()).sort(function (a, b) {
+    return groups.get(b).length - groups.get(a).length || cmpPyStr(a, b);
+  });
+  return keys.map(function (key) {
+    var group = groups.get(key);
+    var canceled = group.filter(isCanceled).length;
+    var neverRebooked = 0, loops = 0;
+    forEachCancellationPattern(group, asOf, function (
+        email, cancels, completed, rebooked, upcoming) {
+      if (!rebooked && !upcoming) neverRebooked++;
+      if (cancels.length >= 3) loops++;
+    });
+    return {
+      host: group[0].host || "(no host)",
+      bookings: group.length,
+      canceled: canceled,
+      cancellation_rate: round1(100.0 * canceled / group.length),
+      never_rebooked: neverRebooked,
+      reschedule_loops: loops
+    };
+  });
 }
 function summarize(bookings, findings, present, asOf) {
   var errors = findings.filter(function (f) {
@@ -1478,6 +1513,9 @@ function summarize(bookings, findings, present, asOf) {
   summary.set("by_weekday", byWeekday);
   summary.set("hosts", hosts);
   summary.set("findings_by_code", findingsByCode);
+  if (present.has("host"))
+    summary.set("by_host_cancellations",
+                hostCancellationRows(bookings, present, asOf));
   return { summary: summary, bookingRows: bookingRows };
 }
 function renderText(result, findings, opts, asOf, present) {
@@ -1545,6 +1583,26 @@ function renderText(result, findings, opts, asOf, present) {
               summary.get("by_event_type"));
   rateSection("Cancellation rate by weekday:", "weekday",
               summary.get("by_weekday"));
+  var hostCancellations = summary.get("by_host_cancellations");
+  if (hostCancellations && hostCancellations.length) {
+    lines.push("");
+    lines.push("Cancellations by host:");
+    lines.push(padRightCp("host", 20) + " " +
+               padLeftCp("bookings", 9) + " " +
+               padLeftCp("canceled", 9) + " " +
+               padLeftCp("rate", 8) + " " +
+               padLeftCp("never rebooked", 14) + " " +
+               padLeftCp("loops", 5));
+    hostCancellations.forEach(function (entry) {
+      lines.push(padRightCp(cpSlice(entry.host, 20), 20) + " " +
+        padLeftCp(String(entry.bookings), 9) + " " +
+        padLeftCp(String(entry.canceled), 9) + " " +
+        padLeftCp(formatFixedPy(
+          rawNum(entry.cancellation_rate), 1), 7) + "% " +
+        padLeftCp(String(entry.never_rebooked), 14) + " " +
+        padLeftCp(String(entry.reschedule_loops), 5));
+    });
+  }
   if (summary.get("hosts").length) {
     lines.push("");
     lines.push("Bookings per host:");
